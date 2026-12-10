@@ -1,0 +1,211 @@
+/*
+ * flowtrack: per-second motion and load records for material flow analysis
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * What it does
+ * ------------
+ * A sampling thread reads accelerometer, gyroscope and the optical sensor
+ * inputs at 50 Hz and condenses them into one record per second. The main
+ * loop decides which seconds are sent (only around activity in AUTO mode),
+ * packs the records into events named "loc-data" of at most PAYLOAD_MAX
+ * bytes (one Data Operation each) and keeps packets while offline.
+ *
+ * Event "loc-data", JSON:
+ *   v   format version (1)
+ *   t   Unix time of the first record in s (0 = time not yet known)
+ *   s   sequence number of the first record (seconds since flowtrack start)
+ *   m   mode: 0 off, 1 auto, 2 always
+ *   b   battery state of charge in % (-1 = unknown)
+ *   p   power source (System.powerSource(): 1 VIN, 2 USB host, 3 USB adapter,
+ *       5 battery)
+ *   gb  gyroscope bias x,y,z in 0.01 deg/s (already subtracted below)
+ *   sm  lowest number of samples in one second within this packet (normal 50)
+ *   lq  records lost since boot because the main loop was too slow
+ *   lp  packets lost since boot because the outbox was full (offline too long)
+ *   ir  IMU restarts since boot
+ *   r   records, separated by ';', fields separated by ',':
+ *         dt   seconds since the first record (s + dt = sequence number)
+ *         L    optical sensor: 1 = OUT1 active, 0 = OUT1 inactive,
+ *              X = OUT1 and OUT2 both inactive (cable break or no supply),
+ *              E = both active (fault); X and E only with FLOWTRACK_USE_OUT2
+ *         c    number of OUT1 changes within the second
+ *         vib  standard deviation of |a| in mg (vibration, driving)
+ *         ax,ay,az  mean acceleration in mg (gravity included: tilt)
+ *         rx,ry,rz  rotation within the second in 0.1 deg (bias removed)
+ *       optional, only with a new GNSS fix:
+ *         lat,lon   degrees * 1e5
+ *         v    GNSS speed in 0.1 m/s
+ *         acc  horizontal accuracy in m
+ *
+ * Cloud function "ftmode": "auto", "always", "off"; empty argument returns
+ * the current mode. The mode is not stored: after a restart it is
+ * FLOWTRACK_DEFAULT_MODE again.
+ */
+
+#pragma once
+
+#include "Particle.h"
+#include "cloud_service.h"
+#include <atomic>
+#include <deque>
+
+// AO038 OUT2 (dark switching) wired through the second voltage divider to
+// M8 pin 4 (D9). Enables the cable break detection. Set to 0 if pin 4 is
+// not connected (an open input would read random values).
+#ifndef FLOWTRACK_USE_OUT2
+#define FLOWTRACK_USE_OUT2              (1)
+#endif
+
+// Mode after a restart: 0 off, 1 auto, 2 always
+#ifndef FLOWTRACK_DEFAULT_MODE
+#define FLOWTRACK_DEFAULT_MODE          (1)
+#endif
+
+namespace flowtrack {
+
+// ---- Inputs ----------------------------------------------------------------
+constexpr pin_t PIN_OUT1 = D3;                  // M8 pin 3, AO038 OUT1 (light switching)
+constexpr pin_t PIN_OUT2 = D9;                  // M8 pin 4, AO038 OUT2 (dark switching)
+
+// ---- Sampling --------------------------------------------------------------
+constexpr system_tick_t SAMPLE_PERIOD_MS = 20;  // 50 Hz
+constexpr float GYRO_RANGE_DPS = 250.0f;        // forklift turns stay well below
+constexpr float GYRO_RATE_HZ = 50.0f;           // matches the sampling rate
+
+// ---- Activity detection (AUTO mode) -----------------------------------------
+constexpr uint16_t VIB_ACTIVE_MG = 20;          // vibration that counts as activity
+constexpr int16_t ROT_ACTIVE_DECIDEG = 30;      // 3.0 deg turned within one second
+constexpr uint32_t HOLD_S = 30;                 // keep sending this long after activity
+constexpr size_t PRE_ROLL = 3;                  // seconds sent from before the activity
+
+// ---- Gyroscope bias (estimated while the vehicle stands still) --------------
+constexpr uint16_t VIB_STILL_MG = 8;
+constexpr float GYRO_STILL_DPS = 5.0f;
+constexpr float GYRO_BIAS_ALPHA = 0.1f;
+
+// ---- Packets ---------------------------------------------------------------
+constexpr const char* EVENT_NAME = "loc-data";  // "loc" prefix: existing webhook logs it
+constexpr const char* FUNCTION_NAME = "ftmode";
+constexpr uint32_t PACKET_S = 25;               // at most this many seconds per packet
+constexpr size_t PAYLOAD_MAX = 1000;            // bytes per event = 1 Data Operation
+constexpr size_t HEADER_MAX = 180;              // reserved for the JSON header
+constexpr size_t OUTBOX_MAX = 20;               // packets kept while offline (~20 KB RAM)
+constexpr unsigned MAX_IN_FLIGHT = 2;
+constexpr system_tick_t SEND_SPACING_MS = 1000;
+constexpr system_tick_t IN_FLIGHT_TIMEOUT_MS = 120000;
+constexpr std::size_t PUBLISH_PRIORITY = 1;     // below the standard "loc" events (0)
+constexpr int FORMAT_VERSION = 1;
+
+static_assert(PAYLOAD_MAX <= particle::protocol::MAX_EVENT_DATA_LENGTH,
+              "PAYLOAD_MAX exceeds the event data size of this Device OS");
+
+enum class Mode : int {
+    OFF = 0,
+    AUTO = 1,
+    ALWAYS = 2,
+};
+
+// One second, condensed by the sampling thread
+struct SecRecord {
+    uint32_t seq;           // seconds since flowtrack start
+    uint32_t time;          // Unix time, 0 = unknown
+    uint16_t samples;       // IMU samples in this second
+    char load;              // '0', '1', 'X', 'E'
+    uint8_t changes;        // OUT1 changes
+    int16_t ax, ay, az;     // mg
+    uint16_t vib;           // mg
+    int16_t rx, ry, rz;     // 0.1 deg
+    int16_t bx, by, bz;     // gyroscope bias, 0.01 deg/s
+};
+
+class Flowtrack {
+public:
+    static Flowtrack& instance();
+
+    // Call in setup() after Tracker::instance().init()
+    int init();
+
+    // Call in loop() after Tracker::instance().loop()
+    void loop();
+
+private:
+    Flowtrack() = default;
+
+    // Sums over one second, sampling thread only
+    struct Accum {
+        uint32_t n;
+        uint32_t errors;
+        float ax, ay, az;   // g
+        float m, m2;        // |a| - 1 g and its square
+        float gx, gy, gz;   // deg/s, for the mean rate
+        float rx, ry, rz;   // deg, integrated
+        float t;            // s, integrated time
+        uint16_t codes[4];
+        uint8_t changes;
+    };
+
+    static void threadEntry(void* context);
+    void sampleLoop();
+    SecRecord finishSecond(const Accum& acc, uint32_t seq);
+
+    void handleRecord(const SecRecord& rec);
+    void appendRecord(const SecRecord& rec, bool withGnss);
+    void flush();
+    void pumpOutbox();
+    int onPublished(CloudServiceStatus status, String&& data);
+    void housekeeping();
+    int fnMode(String arg);
+
+    static Flowtrack* instance_;
+
+    bool started_ = false;
+    os_thread_t thread_ = nullptr;
+    os_queue_t queue_ = nullptr;
+
+    // Sampling thread state
+    float biasX_ = 0.0f, biasY_ = 0.0f, biasZ_ = 0.0f;
+    bool biasValid_ = false;
+
+    // Main loop state
+    Mode mode_ = static_cast<Mode>(FLOWTRACK_DEFAULT_MODE);
+    bool recording_ = false;
+    bool everActive_ = false;
+    bool haveLastLoad_ = false;
+    char lastLoad_ = '0';
+    uint32_t lastActiveSeq_ = 0;
+    SecRecord preRoll_[PRE_ROLL] = {};
+    size_t preRollCount_ = 0;
+    size_t preRollHead_ = 0;
+
+    char recBuf_[PAYLOAD_MAX] = {};
+    size_t recLen_ = 0;
+    uint32_t firstSeq_ = 0;
+    uint32_t firstTime_ = 0;
+    uint16_t minSamples_ = 0xffff;
+    SecRecord lastRec_ = {};
+    time_t lastFixTime_ = 0;
+
+    std::deque<String> outbox_;
+    unsigned inFlight_ = 0;
+    system_tick_t lastSendMs_ = 0;
+    system_tick_t lastHousekeepingMs_ = 0;
+
+    // Counters
+    std::atomic<uint32_t> lostRecords_{0};  // written by the sampling thread
+    uint32_t lostPackets_ = 0;
+    uint32_t sentPackets_ = 0;
+    uint32_t imuRestarts_ = 0;
+};
+
+} // namespace flowtrack

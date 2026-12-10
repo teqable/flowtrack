@@ -26,6 +26,13 @@ struct Bmi160Accelerometer {
     float z;
 };
 
+// flowtrack: angular rate in degrees per second
+struct Bmi160Gyroscope {
+    float x;
+    float y;
+    float z;
+};
+
 enum class Bmi160AccelSignificantMotionSkip {
     SIG_MOTION_SKIP_1_5_S           = 0,
     SIG_MOTION_SKIP_3_0_S           = 1,
@@ -173,6 +180,16 @@ public:
     bool isMotionDetect(uint32_t val);
     bool isHighGDetect(uint32_t val);
 
+    // flowtrack: continuous mode keeps accelerometer and gyroscope in normal
+    // power mode. While active, sleep() leaves the IMU running, wakeup() selects
+    // normal instead of low power mode, and reset() restores the mode.
+    int startContinuous(float gyroRange, float gyroRate);
+    int stopContinuous();
+    bool isContinuous() const { return continuous_; }
+    int getAccelGyro(Bmi160Accelerometer& accel, Bmi160Gyroscope& gyro);
+    int getPmuStatus(uint8_t& val);
+    int getErrorRegister(uint8_t& val);
+
     static Bmi160& getInstance();
 
 private:
@@ -204,6 +221,7 @@ private:
 
     int writeRegister(uint8_t reg, uint8_t val);
     int readRegister(uint8_t reg, uint8_t* val, int length = 1);
+    int applyContinuous();
 
     InterfaceType type_;
     TwoWire* wire_;
@@ -218,6 +236,10 @@ private:
     int rangeAccel_;
     float rateAccel_;
     uint8_t latchShadow_;
+    bool continuous_;          // flowtrack
+    float rangeGyro_;          // flowtrack, degrees per second
+    uint8_t gyroRangeReg_;     // flowtrack, GYR_RANGE register value
+    uint8_t gyroConfReg_;      // flowtrack, GYR_CONF register value
     os_queue_t motionSyncQueue_;
     static RecursiveMutex mutex_;
 }; // class Bmi160

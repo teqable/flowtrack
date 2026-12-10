@@ -17,6 +17,7 @@
 #include "Particle.h"
 #include "tracker_config.h"
 #include "tracker.h"
+#include "flowtrack.h"
 
 SYSTEM_THREAD(ENABLED);
 SYSTEM_MODE(SEMI_AUTOMATIC);
@@ -61,9 +62,11 @@ ThrottledSerialLogHandler logHandler(115200, LOG_LEVEL_TRACE, {
 void setup()
 {
     Tracker::instance().init();
+    flowtrack::Flowtrack::instance().init();
 }
 
 void loop()
 {
     Tracker::instance().loop();
+    flowtrack::Flowtrack::instance().loop();
 }

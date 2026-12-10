@@ -37,6 +37,10 @@ Bmi160::Bmi160()
           rangeAccel_(BMI160_ACCEL_RANGE_DEFAULT),
           rateAccel_(BMI160_ACCEL_RATE_DEFAULT),
           latchShadow_(0),
+          continuous_(false),
+          rangeGyro_(250.0f),
+          gyroRangeReg_(GYRO_RANGE_250DPS),
+          gyroConfReg_((GYRO_CONF_BWP_NORMAL << GYR_CONF_BWP_SHIFT) | 0x07), // 50 Hz
           motionSyncQueue_(nullptr) {
 
 }
@@ -203,12 +207,20 @@ int Bmi160::reset() {
         CHECK(setSpiMode());
     }
     CHECK(initialize());
+    if (continuous_) {
+        // flowtrack: a reset must not stop the continuous measurement
+        CHECK(applyContinuous());
+    }
     return SYSTEM_ERROR_NONE;
 }
 
 int Bmi160::sleep() {
     const std::lock_guard<RecursiveMutex> lock(mutex_);
     CHECK_TRUE(initialized_, SYSTEM_ERROR_INVALID_STATE);
+    if (continuous_) {
+        // flowtrack: keep accelerometer and gyroscope running
+        return SYSTEM_ERROR_NONE;
+    }
     CHECK(writeRegister(Bmi160Register::CMD_ADDR, Bmi160Command::CMD_ACC_PMU_MODE_SUSPEND));
     delay(BMI160_ACC_PMU_CMD_TIME);
     accelPmu_ = PMU_STATUS_ACC_SUSPEND;
@@ -218,6 +230,10 @@ int Bmi160::sleep() {
 int Bmi160::wakeup() {
     const std::lock_guard<RecursiveMutex> lock(mutex_);
     CHECK_TRUE(initialized_, SYSTEM_ERROR_INVALID_STATE);
+    if (continuous_) {
+        // flowtrack: accelerometer stays in normal mode while the gyroscope runs
+        return SYSTEM_ERROR_NONE;
+    }
     CHECK(writeRegister(Bmi160Register::CMD_ADDR, Bmi160Command::CMD_ACC_PMU_MODE_LOW));
     delay(BMI160_ACC_PMU_CMD_TIME);
     accelPmu_ = PMU_STATUS_ACC_LOW;
@@ -304,8 +320,8 @@ int Bmi160::setAccelRate(float& rate, bool feedback) {
 
     auto odr = convertRateToOdr(workRate);
 
-    // Enable undersampling
-    uint8_t reg = ACC_CONF_USAMPLE_MASK | odr | (ACCEL_CONF_BWP_NORMAL << ACC_CONF_BWP_SHIFT);
+    // Enable undersampling (low power mode); not in flowtrack continuous (normal) mode
+    uint8_t reg = (continuous_ ? 0 : ACC_CONF_USAMPLE_MASK) | odr | (ACCEL_CONF_BWP_NORMAL << ACC_CONF_BWP_SHIFT);
 
     CHECK(writeRegister(Bmi160Register::ACC_CONF_ADDR, reg));
     rateAccel_ = convertOdrToRate(odr);
@@ -756,6 +772,136 @@ int Bmi160::readRegister(uint8_t reg, uint8_t* val, int length) {
     }
 
     return SYSTEM_ERROR_INVALID_STATE;
+}
+
+// ---------------------------------------------------------------------------
+// flowtrack: continuous accelerometer + gyroscope measurement
+// ---------------------------------------------------------------------------
+
+int Bmi160::applyContinuous() {
+    // Assumed lock already acquired
+
+    // Accelerometer to normal mode, then switch off undersampling
+    // (undersampling belongs to low power mode only)
+    CHECK(writeRegister(Bmi160Register::CMD_ADDR, Bmi160Command::CMD_ACC_PMU_MODE_NORMAL));
+    delay(BMI160_ACC_PMU_CMD_TIME);
+    accelPmu_ = PMU_STATUS_ACC_NORMAL;
+
+    uint8_t reg = 0;
+    CHECK(readRegister(Bmi160Register::ACC_CONF_ADDR, &reg));
+    reg &= ~(ACC_CONF_USAMPLE_MASK | ACC_CONF_BWP_MASK);
+    reg |= (ACCEL_CONF_BWP_NORMAL << ACC_CONF_BWP_SHIFT);
+    CHECK(writeRegister(Bmi160Register::ACC_CONF_ADDR, reg));
+
+    // Gyroscope: range and output data rate, then normal mode
+    CHECK(writeRegister(Bmi160Register::GYR_RANGE_ADDR, gyroRangeReg_));
+    CHECK(writeRegister(Bmi160Register::GYR_CONF_ADDR, gyroConfReg_));
+    CHECK(writeRegister(Bmi160Register::CMD_ADDR, Bmi160Command::CMD_GYR_PMU_MODE_NORMAL));
+    delay(BMI160_GYRO_PMU_CMD_TIME);
+    gyroPmu_ = PMU_STATUS_GYRO_NORMAL;
+
+    uint8_t err = 0;
+    if (readRegister(Bmi160Register::ERR_REG_ADDR, &err) == SYSTEM_ERROR_NONE && err != 0) {
+        Log.warn("BMI160 ERR_REG 0x%02x after continuous setup", err);
+    }
+
+    return SYSTEM_ERROR_NONE;
+}
+
+int Bmi160::startContinuous(float gyroRange, float gyroRate) {
+    const std::lock_guard<RecursiveMutex> lock(mutex_);
+    CHECK_TRUE(initialized_, SYSTEM_ERROR_INVALID_STATE);
+
+    if (gyroRange <= 125.0f) {
+        gyroRangeReg_ = GYRO_RANGE_125DPS;
+        rangeGyro_ = 125.0f;
+    }
+    else if (gyroRange <= 250.0f) {
+        gyroRangeReg_ = GYRO_RANGE_250DPS;
+        rangeGyro_ = 250.0f;
+    }
+    else if (gyroRange <= 500.0f) {
+        gyroRangeReg_ = GYRO_RANGE_500DPS;
+        rangeGyro_ = 500.0f;
+    }
+    else if (gyroRange <= 1000.0f) {
+        gyroRangeReg_ = GYRO_RANGE_1000DPS;
+        rangeGyro_ = 1000.0f;
+    }
+    else {
+        gyroRangeReg_ = GYRO_RANGE_2000DPS;
+        rangeGyro_ = 2000.0f;
+    }
+
+    if (gyroRate < GYRO_RATE_MIN) {
+        gyroRate = GYRO_RATE_MIN;
+    }
+    else if (gyroRate > GYRO_RATE_MAX) {
+        gyroRate = GYRO_RATE_MAX;
+    }
+    // Same ODR coding as the accelerometer: 25 Hz = 6, 50 Hz = 7, 100 Hz = 8, ...
+    auto odr = convertRateToOdr(gyroRate);
+    gyroConfReg_ = (uint8_t)((GYRO_CONF_BWP_NORMAL << GYR_CONF_BWP_SHIFT) | (odr & GYR_CONF_ODR_MASK));
+
+    continuous_ = true;
+    return applyContinuous();
+}
+
+int Bmi160::stopContinuous() {
+    const std::lock_guard<RecursiveMutex> lock(mutex_);
+    CHECK_TRUE(initialized_, SYSTEM_ERROR_INVALID_STATE);
+
+    continuous_ = false;
+    CHECK(writeRegister(Bmi160Register::CMD_ADDR, Bmi160Command::CMD_GYR_PMU_MODE_SUSPEND));
+    delay(BMI160_ACC_PMU_CMD_TIME);
+    gyroPmu_ = PMU_STATUS_GYRO_SUSPEND;
+
+    // Back to the state after wakeup(): low power mode with undersampling
+    uint8_t reg = 0;
+    CHECK(readRegister(Bmi160Register::ACC_CONF_ADDR, &reg));
+    reg |= ACC_CONF_USAMPLE_MASK;
+    CHECK(writeRegister(Bmi160Register::ACC_CONF_ADDR, reg));
+    CHECK(writeRegister(Bmi160Register::CMD_ADDR, Bmi160Command::CMD_ACC_PMU_MODE_LOW));
+    delay(BMI160_ACC_PMU_CMD_TIME);
+    accelPmu_ = PMU_STATUS_ACC_LOW;
+
+    return SYSTEM_ERROR_NONE;
+}
+
+int Bmi160::getAccelGyro(Bmi160Accelerometer& accel, Bmi160Gyroscope& gyro) {
+    const std::lock_guard<RecursiveMutex> lock(mutex_);
+    CHECK_TRUE(initialized_, SYSTEM_ERROR_INVALID_STATE);
+
+    // One burst read keeps gyroscope and accelerometer samples together:
+    // 0x0C..0x11 gyroscope x/y/z, 0x12..0x17 accelerometer x/y/z (little endian)
+    uint8_t buffer[12];
+    CHECK(readRegister(Bmi160Register::GYRO_DATA_START_ADDR, buffer, arraySize(buffer)));
+
+    int16_t raw[6];
+    for (int i = 0; i < 6; i++) {
+        raw[i] = (int16_t)((uint16_t)buffer[2 * i] | ((uint16_t)buffer[2 * i + 1] << 8));
+    }
+
+    gyro.x = convertValue((float)raw[0], rangeGyro_, GYRO_FULL_RANGE);
+    gyro.y = convertValue((float)raw[1], rangeGyro_, GYRO_FULL_RANGE);
+    gyro.z = convertValue((float)raw[2], rangeGyro_, GYRO_FULL_RANGE);
+    accel.x = convertValue((float)raw[3], (float)rangeAccel_, ACCEL_FULL_RANGE);
+    accel.y = convertValue((float)raw[4], (float)rangeAccel_, ACCEL_FULL_RANGE);
+    accel.z = convertValue((float)raw[5], (float)rangeAccel_, ACCEL_FULL_RANGE);
+
+    return SYSTEM_ERROR_NONE;
+}
+
+int Bmi160::getPmuStatus(uint8_t& val) {
+    const std::lock_guard<RecursiveMutex> lock(mutex_);
+    CHECK_TRUE(initialized_, SYSTEM_ERROR_INVALID_STATE);
+    return readRegister(Bmi160Register::PMU_STATUS_ADDR, &val);
+}
+
+int Bmi160::getErrorRegister(uint8_t& val) {
+    const std::lock_guard<RecursiveMutex> lock(mutex_);
+    CHECK_TRUE(initialized_, SYSTEM_ERROR_INVALID_STATE);
+    return readRegister(Bmi160Register::ERR_REG_ADDR, &val);
 }
 
 RecursiveMutex Bmi160::mutex_;

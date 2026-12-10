@@ -33,6 +33,22 @@ const unsigned long BMI160_GYRO_PMU_CMD_TIME = 80; // milliseconds, PMU mode of 
 const unsigned long BMI160_SOFT_RESET_CMD_TIME = 1; // milliseconds, soft reset time
 const unsigned int BMI160_INT_LATCH_CLEAR_TIME = 400; // microseconds, idle time between I2C write accesses
 
+// flowtrack: gyroscope constants
+const float GYRO_FULL_RANGE = 32768.0;
+const int GYRO_CONF_BWP_NORMAL = 2;
+#define GYR_CONF_BWP_SHIFT              (4)
+#define GYR_CONF_ODR_MASK               (0xf)
+const float GYRO_RATE_MIN = 25.0f;   // Hz
+const float GYRO_RATE_MAX = 400.0f;  // Hz (chip allows up to 3200)
+
+enum Bmi160GyroRange: uint8_t {
+    GYRO_RANGE_2000DPS      = 0x0,
+    GYRO_RANGE_1000DPS      = 0x1,
+    GYRO_RANGE_500DPS       = 0x2,
+    GYRO_RANGE_250DPS       = 0x3,
+    GYRO_RANGE_125DPS       = 0x4,
+};
+
 // Resister addresses
 enum Bmi160Register: uint8_t {
     CHIPID_ADDR             = 0x00,
@@ -49,6 +65,8 @@ enum Bmi160Register: uint8_t {
     INT_STATUS_3_ADDR       = 0x1f,
     ACC_CONF_ADDR           = 0x40,
     ACC_RANGE_ADDR          = 0x41,
+    GYR_CONF_ADDR           = 0x42,   // flowtrack
+    GYR_RANGE_ADDR          = 0x43,   // flowtrack
     INT_EN_0_ADDR           = 0x50,
     INT_EN_1_ADDR           = 0x51,
     INT_EN_2_ADDR           = 0x52,
@@ -383,6 +401,8 @@ enum Bmi160Command: uint8_t {
     CMD_ACC_PMU_MODE_SUSPEND    = 0x10,
     CMD_ACC_PMU_MODE_NORMAL     = 0x11,
     CMD_ACC_PMU_MODE_LOW        = 0x12,
+    CMD_GYR_PMU_MODE_SUSPEND    = 0x14,   // flowtrack
+    CMD_GYR_PMU_MODE_NORMAL     = 0x15,   // flowtrack
     CMD_INT_RESET               = 0xb1,
     CMD_SOFT_RESET              = 0xb6,
 };
