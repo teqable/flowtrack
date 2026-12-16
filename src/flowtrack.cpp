@@ -320,9 +320,12 @@ void Flowtrack::bleThreadEntry(void* context) {
 }
 
 void Flowtrack::bleLoop() {
+    // Without this, Device OS reports each device only once per scan call
+    BleScanFilter filter;
+    filter.allowDuplicates(true);
     while (true) {
         // Blocks for BLE_SCAN_TIMEOUT, results arrive in onScanResult()
-        int ret = BLE.scan(&Flowtrack::onScanResult, this);
+        int ret = BLE.scanWithFilter(filter, &Flowtrack::onScanResult, this);
         if (ret < 0) {
             delay(1000);    // BLE not ready (yet): try again later
         }

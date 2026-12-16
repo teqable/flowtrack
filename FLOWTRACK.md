@@ -92,8 +92,8 @@ firmware replaces it.
 ### Version
 
 The console shows the firmware version from `TRACKER_PRODUCT_VERSION` in
-`src/tracker_config.h`: 2302 = Tracker Edge v23 + flowtrack revision 02.
-Increase it with every release (2303, …). On a new Tracker Edge base, e.g. v24,
+`src/tracker_config.h`: 2303 = Tracker Edge v23 + flowtrack revision 03.
+Increase it with every release (2304, …). On a new Tracker Edge base, e.g. v24,
 continue with 2401. Maximum 65535.
 
 ### Flashing over USB from a rootless container
