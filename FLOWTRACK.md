@@ -80,14 +80,27 @@ afterwards, oldest first. Lost data shows up in `lq` and `lp`.
 
 ## Build and flash
 
+Compile in the Particle cloud (no local toolchain needed):
+
 ```
 particle compile tracker . --target 6.4.1 --saveTo flowtrack.bin
-particle flash --local flowtrack.bin      # USB
-particle flash <device> flowtrack.bin     # over the air
 ```
 
-Mark the device as development device in the console, otherwise the product
-firmware replaces it.
+**Normal way: over the air.** The device must be online and part of the
+product; it does not need an owner (unclaimed product device). Costs about
+0.14 MB of cellular data per update, no Data Operations.
+
+```
+particle cloud flash <device-id> flowtrack.bin --product <product-id>
+```
+
+"Flash success!" only means the cloud accepted the firmware; the device then
+downloads it (LED blinking magenta) and restarts. The console shows the new
+version a minute later. The command also marks the device as development
+device, so the product firmware does not replace it.
+
+**USB** is needed for the first Device OS update of a new device and as a fallback
+(see below).
 
 ### Version
 
@@ -96,25 +109,57 @@ The console shows the firmware version from `TRACKER_PRODUCT_VERSION` in
 Increase it with every release (2304, …). On a new Tracker Edge base, e.g. v24,
 continue with 2401. Maximum 65535.
 
+### Setting up a new tracker
+
+Tested with a Tracker One from the factory (old Device OS, did not connect to
+the cloud before the update).
+
+1. **Console:** product → Devices → Add Devices → Add One Device, enter the
+   serial number from the label. Then ⋯ → Mark as development device, and give
+   it a name. Do this before switching it on.
+2. **Wake up:** connect USB-C. The tracker leaves shipping mode.
+3. **Device OS over USB** (see the next section for the container issue):
+   ```
+   particle update --target 6.4.1         # writes the normal-mode parts, then usually stops
+   particle usb list                      # ", DFU" at the end = DFU mode
+   particle usb dfu                       # only if not yet in DFU mode; a timeout error is normal
+   particle update --target 6.4.1         # writes the DFU parts; "Unable to reconnect" at the end is fine
+   ```
+   `lsusb | grep 2b04` on the host should then show `2b04:c01a` (normal mode),
+   and the LED should end in breathing cyan (connected; can take a few minutes).
+4. **Application over the air:** `particle cloud flash …` as above.
+5. **Check:** console shows the version; the serial log shows
+   `[app.flowtrack] started, …, BLE on` and a status line every minute.
+6. **Location settings:** development devices do not get the fleet
+   configuration; set the location intervals on the device's Gateway settings
+   tab.
+
+Device OS over the air should also work (the cloud sends missing Device OS
+parts when an application needs them), but it requires the device to connect
+with its factory firmware first; not tested.
+
 ### Flashing over USB from a rootless container
 
 A CLI command running in a rootless container does not see the device again
 after it reconnects to USB in another mode (normal ↔ DFU). Commands then fail
-with "Unable to reconnect" or a timeout, although the step itself worked. Run
-the steps one by one and check the mode in between:
+with "Unable to reconnect" or a timeout, although the step itself often worked.
+Run the steps one by one and check the mode in between:
 
 ```
 particle usb list                      # ", DFU" at the end = DFU mode
 particle usb dfu                       # to DFU mode; a timeout error is normal
-particle update --target 6.4.1         # Device OS; repeat until the device boots
-particle flash --local flowtrack.bin   # application
+particle update --target 6.4.1         # Device OS
+particle flash --local flowtrack.bin   # application (only in DFU mode, see below)
 particle usb reset                     # leave DFU mode if it stays there
 ```
 
-In DFU mode, `particle flash --local` cannot read the installed Device OS
-version and writes the application only. Update Device OS with
-`particle update --target 6.4.1` first. On the laptop, `lsusb | grep 2b04`
-shows the mode as well: `2b04:c01a` normal, `2b04:d01a` DFU.
+- In DFU mode, `particle flash --local` cannot read the installed Device OS
+  version and writes the application only. Update Device OS with
+  `particle update --target 6.4.1` first.
+- While the tracker runs flowtrack, `particle usb dfu` may time out without
+  switching. Use flashing over the air for the application instead.
+- On the host, `lsusb | grep 2b04` shows the mode: `2b04:c01a` normal,
+  `2b04:d01a` DFU.
 
 ## Serial log
 
