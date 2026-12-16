@@ -16,13 +16,15 @@
  * What it does
  * ------------
  * A sampling thread reads accelerometer, gyroscope and the optical sensor
- * inputs at 50 Hz and condenses them into one record per second. The main
+ * inputs at 50 Hz and condenses them into one record per second. A BLE thread
+ * scans continuously for beacons (Eddystone, iBeacon, Teltonika EYE) and adds
+ * the strongest beacon of each second to the record. The main
  * loop decides which seconds are sent (only around activity in AUTO mode),
  * packs the records into events named "loc-data" of at most PAYLOAD_MAX
  * bytes (one Data Operation each) and keeps packets while offline.
  *
  * Event "loc-data", JSON:
- *   v   format version (1)
+ *   v   format version (2)
  *   t   Unix time of the first record in s (0 = time not yet known)
  *   s   sequence number of the first record (seconds since flowtrack start)
  *   m   mode: 0 off, 1 auto, 2 always
@@ -34,6 +36,7 @@
  *   lq  records lost since boot because the main loop was too slow
  *   lp  packets lost since boot because the outbox was full (offline too long)
  *   ir  IMU restarts since boot
+ *   bl  beacon packets received since boot (all beacons)
  *   r   records, separated by ';', fields separated by ',':
  *         dt   seconds since the first record (s + dt = sequence number)
  *         L    optical sensor: 1 = OUT1 active, 0 = OUT1 inactive,
@@ -43,6 +46,10 @@
  *         vib  standard deviation of |a| in mg (vibration, driving)
  *         ax,ay,az  mean acceleration in mg (gravity included: tilt)
  *         rx,ry,rz  rotation within the second in 0.1 deg (bias removed)
+ *         bid  strongest beacon of the second: last 3 bytes of its BLE address
+ *              as hex, e.g. "123456" for C0:FF:EE:12:34:56; empty if none
+ *         brssi  its strongest signal in the second in dBm; empty if none
+ *         bn   number of its packets received in the second; empty if none
  *       optional, only with a new GNSS fix:
  *         lat,lon   degrees * 1e5
  *         v    GNSS speed in 0.1 m/s
@@ -67,6 +74,11 @@
 #define FLOWTRACK_USE_OUT2              (1)
 #endif
 
+// Scan for BLE beacons (Eddystone, iBeacon, Teltonika EYE)
+#ifndef FLOWTRACK_USE_BLE
+#define FLOWTRACK_USE_BLE               (1)
+#endif
+
 // Mode after a restart: 0 off, 1 auto, 2 always
 #ifndef FLOWTRACK_DEFAULT_MODE
 #define FLOWTRACK_DEFAULT_MODE          (1)
@@ -82,6 +94,12 @@ constexpr pin_t PIN_OUT2 = D9;                  // M8 pin 4, AO038 OUT2 (dark sw
 constexpr system_tick_t SAMPLE_PERIOD_MS = 20;  // 50 Hz
 constexpr float GYRO_RANGE_DPS = 250.0f;        // forklift turns stay well below
 constexpr float GYRO_RATE_HZ = 50.0f;           // matches the sampling rate
+
+// ---- BLE beacons -------------------------------------------------------------
+constexpr uint16_t BLE_SCAN_INTERVAL = 80;      // 50 ms, in 0.625 ms units
+constexpr uint16_t BLE_SCAN_WINDOW = 80;        // = interval: listen all the time
+constexpr uint16_t BLE_SCAN_TIMEOUT = 500;      // 5 s per scan call (10 ms units), restarted at once
+constexpr size_t BLE_TABLE_SIZE = 8;            // beacons tracked within one second
 
 // ---- Activity detection (AUTO mode) -----------------------------------------
 constexpr uint16_t VIB_ACTIVE_MG = 20;          // vibration that counts as activity
@@ -105,7 +123,7 @@ constexpr unsigned MAX_IN_FLIGHT = 2;
 constexpr system_tick_t SEND_SPACING_MS = 1000;
 constexpr system_tick_t IN_FLIGHT_TIMEOUT_MS = 120000;
 constexpr std::size_t PUBLISH_PRIORITY = 1;     // below the standard "loc" events (0)
-constexpr int FORMAT_VERSION = 1;
+constexpr int FORMAT_VERSION = 2;
 
 static_assert(PAYLOAD_MAX <= particle::protocol::MAX_EVENT_DATA_LENGTH,
               "PAYLOAD_MAX exceeds the event data size of this Device OS");
@@ -127,6 +145,9 @@ struct SecRecord {
     uint16_t vib;           // mg
     int16_t rx, ry, rz;     // 0.1 deg
     int16_t bx, by, bz;     // gyroscope bias, 0.01 deg/s
+    uint32_t beacon;        // strongest beacon: last 3 address bytes
+    int8_t beaconRssi;      // dBm
+    uint8_t beaconCount;    // packets in this second, 0 = no beacon
 };
 
 class Flowtrack {
@@ -155,7 +176,17 @@ private:
         uint8_t changes;
     };
 
+    struct BleEntry {
+        uint32_t id;
+        int8_t rssi;
+        uint8_t count;
+    };
+
     static void threadEntry(void* context);
+    static void bleThreadEntry(void* context);
+    static void onScanResult(const BleScanResult* result, void* context);
+    void bleLoop();
+    void takeBestBeacon(SecRecord& rec);
     void sampleLoop();
     SecRecord finishSecond(const Accum& acc, uint32_t seq);
 
@@ -203,6 +234,14 @@ private:
 
     // Counters
     std::atomic<uint32_t> lostRecords_{0};  // written by the sampling thread
+
+    // BLE: filled by the scan callback, emptied each second by the sampling thread
+    os_thread_t bleThread_ = nullptr;
+    Mutex bleMutex_;
+    BleEntry bleTable_[BLE_TABLE_SIZE] = {};
+    size_t bleCount_ = 0;
+    std::atomic<uint32_t> blePackets_{0};
+    uint32_t blePacketsLogged_ = 0;
     uint32_t lostPackets_ = 0;
     uint32_t sentPackets_ = 0;
     uint32_t imuRestarts_ = 0;

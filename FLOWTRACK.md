@@ -3,13 +3,14 @@
 Extension of Particle Tracker Edge v23 for material flow analysis on industrial
 vehicles. On top of the standard `loc` events, the tracker sends one record per
 second while the vehicle is active: vibration, tilt, rotation from the gyroscope,
-the state of an optical sensor (load present or not) and, outdoors, the GNSS fix.
+the state of an optical sensor (load present or not), the strongest BLE beacon
+and, outdoors, the GNSS fix.
 
 ## Changes to Tracker Edge
 
 | File | Change |
 |---|---|
-| `src/flowtrack.h`, `src/flowtrack.cpp` | New module: sampling thread (50 Hz), per-second records, packets, outbox |
+| `src/flowtrack.h`, `src/flowtrack.cpp` | New module: sampling thread (50 Hz), BLE scan thread, per-second records, packets, outbox |
 | `src/main.cpp` | Calls `flowtrack::Flowtrack::instance().init()` and `.loop()` |
 | `lib/bmi160/src/*` | Gyroscope support and a continuous mode that keeps accelerometer and gyroscope in normal power mode |
 
@@ -37,11 +38,12 @@ seconds. The name starts with `loc`, so a webhook that triggers on the prefix
 `src/flowtrack.h`. Example:
 
 ```
-{"v":1,"t":1765360107,"s":107,"m":1,"b":87,"p":1,"gb":[12,-5,3],"sm":50,"lq":0,"lp":0,"ir":0,
- "r":"0,1,0,3,-12,30,998,1,-2,0;1,1,0,45,-12,30,998,1,-2,120,4737689,854169,23,3;..."}
+{"v":2,"t":1765360107,"s":107,"m":1,"b":87,"p":1,"gb":[12,-5,3],"sm":50,"lq":0,"lp":0,"ir":0,"bl":412,
+ "r":"0,1,0,3,-12,30,998,1,-2,0,123456,-67,2;1,1,0,45,-12,30,998,1,-2,120,,,,4737689,854169,23,3;..."}
 ```
 
-Record: `dt,L,c,vib,ax,ay,az,rx,ry,rz[,lat,lon,v,acc]`
+Record: `dt,L,c,vib,ax,ay,az,rx,ry,rz,bid,brssi,bn[,lat,lon,v,acc]` (13 fields, 17
+with GNSS). `bid,brssi,bn` are empty if no beacon was received in that second.
 
 ## Modes
 
@@ -55,6 +57,21 @@ return the current mode). Each call costs one Data Operation.
 - `off`: send nothing extra.
 
 The mode is kept in RAM only; after a restart it is `auto` again.
+
+## BLE beacons
+
+A separate thread scans continuously (100 % scan duty, passive) and accepts
+Eddystone, iBeacon and Teltonika EYE packets; phones and other devices are
+ignored. Each record carries the beacon with the strongest signal in that
+second: the last 3 bytes of its BLE address (as printed by the EYE app, e.g.
+`C0:FF:EE:12:34:56` → `123456`), its strongest RSSI and the number of packets.
+`bl` in the header counts all beacon packets since boot; the serial log shows
+beacon packets per minute.
+
+- Teltonika EYE beacons advertise every 3 s by default. For one value per
+  second, set the advertising interval to 1 s or less in the EYE app.
+- Continuous scanning adds roughly 10–20 mW (estimate).
+- Build with `FLOWTRACK_USE_BLE=0` to switch scanning off.
 
 ## Offline
 
@@ -75,8 +92,8 @@ firmware replaces it.
 ### Version
 
 The console shows the firmware version from `TRACKER_PRODUCT_VERSION` in
-`src/tracker_config.h`: 2301 = Tracker Edge v23 + flowtrack revision 01.
-Increase it with every release (2302, …). On a new Tracker Edge base, e.g. v24,
+`src/tracker_config.h`: 2302 = Tracker Edge v23 + flowtrack revision 02.
+Increase it with every release (2303, …). On a new Tracker Edge base, e.g. v24,
 continue with 2401. Maximum 65535.
 
 ### Flashing over USB from a rootless container

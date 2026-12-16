@@ -62,6 +62,26 @@ uint16_t toUint16(float v) {
     return (uint16_t)lroundf(v);
 }
 
+// Beacon formats we accept; everything else (phones, headsets, ...) is ignored
+bool isBeacon(const BleAdvertisingData& ad) {
+    uint8_t buf[31];
+    // Eddystone: service data for the 16-bit UUID 0xFEAA (little endian)
+    size_t n = ad.get(BleAdvertisingDataType::SERVICE_DATA, buf, sizeof(buf));
+    if (n >= 2 && buf[0] == 0xAA && buf[1] == 0xFE) {
+        return true;
+    }
+    n = ad.get(BleAdvertisingDataType::MANUFACTURER_SPECIFIC_DATA, buf, sizeof(buf));
+    // iBeacon: Apple company ID 0x004C, type 0x02, length 0x15
+    if (n >= 4 && buf[0] == 0x4C && buf[1] == 0x00 && buf[2] == 0x02 && buf[3] == 0x15) {
+        return true;
+    }
+    // Teltonika EYE sensor data: company ID 0x089A
+    if (n >= 2 && buf[0] == 0x9A && buf[1] == 0x08) {
+        return true;
+    }
+    return false;
+}
+
 int16_t absMax3(int16_t a, int16_t b, int16_t c) {
     int m = std::abs((int)a);
     m = std::max(m, std::abs((int)b));
@@ -115,9 +135,32 @@ int Flowtrack::init() {
         return SYSTEM_ERROR_INTERNAL;
     }
 
+#if FLOWTRACK_USE_BLE
+    // In SEMI_AUTOMATIC mode BLE has to be switched on explicitly
+    BLE.on();
+    BleScanParams scanParams = {};
+    scanParams.version = BLE_API_VERSION;
+    scanParams.size = sizeof(BleScanParams);
+    BLE.getScanParameters(&scanParams);
+    scanParams.interval = BLE_SCAN_INTERVAL;
+    scanParams.window = BLE_SCAN_WINDOW;
+    scanParams.timeout = BLE_SCAN_TIMEOUT;
+    scanParams.active = false;              // beacons put their ID in the advertising packet
+    ret = BLE.setScanParameters(&scanParams);
+    if (ret != SYSTEM_ERROR_NONE) {
+        ftLog.error("BLE scan parameters failed: %d", ret);
+    }
+    if (os_thread_create(&bleThread_, "FTBLE", OS_THREAD_PRIORITY_DEFAULT,
+                         Flowtrack::bleThreadEntry, this, OS_THREAD_STACK_SIZE_DEFAULT)) {
+        bleThread_ = nullptr;
+        ftLog.error("BLE thread not started");  // keep going without beacons
+    }
+#endif
+
     started_ = true;
     lastHousekeepingMs_ = millis();
-    ftLog.info("started, mode %d, OUT2 %s", (int)mode_, FLOWTRACK_USE_OUT2 ? "on" : "off");
+    ftLog.info("started, mode %d, OUT2 %s, BLE %s", (int)mode_,
+               FLOWTRACK_USE_OUT2 ? "on" : "off", FLOWTRACK_USE_BLE ? "on" : "off");
     return SYSTEM_ERROR_NONE;
 }
 
@@ -263,7 +306,83 @@ SecRecord Flowtrack::finishSecond(const Accum& acc, uint32_t seq) {
     r.bx = toInt16(biasX_ * 100.0f);
     r.by = toInt16(biasY_ * 100.0f);
     r.bz = toInt16(biasZ_ * 100.0f);
+
+    takeBestBeacon(r);
     return r;
+}
+
+// ---------------------------------------------------------------------------
+// BLE thread
+// ---------------------------------------------------------------------------
+
+void Flowtrack::bleThreadEntry(void* context) {
+    static_cast<Flowtrack*>(context)->bleLoop();
+}
+
+void Flowtrack::bleLoop() {
+    while (true) {
+        // Blocks for BLE_SCAN_TIMEOUT, results arrive in onScanResult()
+        int ret = BLE.scan(&Flowtrack::onScanResult, this);
+        if (ret < 0) {
+            delay(1000);    // BLE not ready (yet): try again later
+        }
+    }
+}
+
+void Flowtrack::onScanResult(const BleScanResult* result, void* context) {
+    // Runs in the BLE thread with a small stack: keep it short
+    if (!result || !context || !isBeacon(result->advertisingData())) {
+        return;
+    }
+    auto self = static_cast<Flowtrack*>(context);
+    const BleAddress& addr = result->address();
+    uint32_t id = ((uint32_t)addr[2] << 16) | ((uint32_t)addr[1] << 8) | (uint32_t)addr[0];
+    int8_t rssi = result->rssi();
+    self->blePackets_++;
+
+    std::lock_guard<Mutex> lock(self->bleMutex_);
+    for (size_t i = 0; i < self->bleCount_; i++) {
+        BleEntry& e = self->bleTable_[i];
+        if (e.id == id) {
+            if (rssi > e.rssi) {
+                e.rssi = rssi;
+            }
+            if (e.count < 255) {
+                e.count++;
+            }
+            return;
+        }
+    }
+    if (self->bleCount_ < BLE_TABLE_SIZE) {
+        self->bleTable_[self->bleCount_++] = {id, rssi, 1};
+        return;
+    }
+    // Table full: replace the weakest entry if this one is stronger
+    size_t weakest = 0;
+    for (size_t i = 1; i < BLE_TABLE_SIZE; i++) {
+        if (self->bleTable_[i].rssi < self->bleTable_[weakest].rssi) {
+            weakest = i;
+        }
+    }
+    if (rssi > self->bleTable_[weakest].rssi) {
+        self->bleTable_[weakest] = {id, rssi, 1};
+    }
+}
+
+void Flowtrack::takeBestBeacon(SecRecord& rec) {
+    // Called by the sampling thread at the end of each second
+    rec.beacon = 0;
+    rec.beaconRssi = 0;
+    rec.beaconCount = 0;
+    std::lock_guard<Mutex> lock(bleMutex_);
+    for (size_t i = 0; i < bleCount_; i++) {
+        if (rec.beaconCount == 0 || bleTable_[i].rssi > rec.beaconRssi) {
+            rec.beacon = bleTable_[i].id;
+            rec.beaconRssi = bleTable_[i].rssi;
+            rec.beaconCount = bleTable_[i].count;
+        }
+    }
+    bleCount_ = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -365,10 +484,16 @@ void Flowtrack::appendRecord(const SecRecord& rec, bool withGnss) {
 
     // dt is relative to the first record of the packet; start a packet if empty
     uint32_t base = (recLen_ == 0) ? rec.seq : firstSeq_;
-    char line[128];
-    int len = snprintf(line, sizeof(line), "%lu,%c,%u,%u,%d,%d,%d,%d,%d,%d%s",
+    char beacon[24] = ",,,";
+    if (rec.beaconCount > 0) {
+        snprintf(beacon, sizeof(beacon), ",%06lx,%d,%u",
+                 (unsigned long)rec.beacon, (int)rec.beaconRssi, (unsigned)rec.beaconCount);
+    }
+
+    char line[160];
+    int len = snprintf(line, sizeof(line), "%lu,%c,%u,%u,%d,%d,%d,%d,%d,%d%s%s",
                        (unsigned long)(rec.seq - base), rec.load, (unsigned)rec.changes, (unsigned)rec.vib,
-                       rec.ax, rec.ay, rec.az, rec.rx, rec.ry, rec.rz, gnss);
+                       rec.ax, rec.ay, rec.az, rec.rx, rec.ry, rec.rz, beacon, gnss);
     if (len <= 0 || len >= (int)sizeof(line)) {
         return;
     }
@@ -376,9 +501,9 @@ void Flowtrack::appendRecord(const SecRecord& rec, bool withGnss) {
     // Packet full: send it and start a new one with this record
     if (recLen_ > 0 && recLen_ + 1 + (size_t)len > PAYLOAD_MAX - HEADER_MAX) {
         flush();
-        len = snprintf(line, sizeof(line), "0,%c,%u,%u,%d,%d,%d,%d,%d,%d%s",
+        len = snprintf(line, sizeof(line), "0,%c,%u,%u,%d,%d,%d,%d,%d,%d%s%s",
                        rec.load, (unsigned)rec.changes, (unsigned)rec.vib,
-                       rec.ax, rec.ay, rec.az, rec.rx, rec.ry, rec.rz, gnss);
+                       rec.ax, rec.ay, rec.az, rec.rx, rec.ry, rec.rz, beacon, gnss);
         if (len <= 0 || len >= (int)sizeof(line)) {
             return;
         }
@@ -413,11 +538,11 @@ void Flowtrack::flush() {
     char payload[PAYLOAD_MAX + 1];
     int len = snprintf(payload, sizeof(payload),
         "{\"v\":%d,\"t\":%lu,\"s\":%lu,\"m\":%d,\"b\":%d,\"p\":%d,"
-        "\"gb\":[%d,%d,%d],\"sm\":%u,\"lq\":%lu,\"lp\":%lu,\"ir\":%lu,\"r\":\"%s\"}",
+        "\"gb\":[%d,%d,%d],\"sm\":%u,\"lq\":%lu,\"lp\":%lu,\"ir\":%lu,\"bl\":%lu,\"r\":\"%s\"}",
         FORMAT_VERSION, (unsigned long)firstTime_, (unsigned long)firstSeq_, (int)mode_,
         battery, power, lastRec_.bx, lastRec_.by, lastRec_.bz, (unsigned)minSamples_,
         (unsigned long)lostRecords_.load(), (unsigned long)lostPackets_, (unsigned long)imuRestarts_,
-        recBuf_);
+        (unsigned long)blePackets_.load(), recBuf_);
 
     recLen_ = 0;
     recBuf_[0] = '\0';
@@ -504,10 +629,13 @@ void Flowtrack::housekeeping() {
         }
     }
 
-    ftLog.info("seq %lu load %c vib %u samples %u | outbox %u in flight %u sent %lu lost rec %lu pkt %lu",
+    uint32_t blePackets = blePackets_.load();
+    ftLog.info("seq %lu load %c vib %u samples %u beacons/min %lu | outbox %u in flight %u sent %lu lost rec %lu pkt %lu",
                (unsigned long)lastRec_.seq, lastRec_.load ? lastRec_.load : '-', (unsigned)lastRec_.vib,
-               (unsigned)lastRec_.samples, (unsigned)outbox_.size(), inFlight_,
+               (unsigned)lastRec_.samples, (unsigned long)(blePackets - blePacketsLogged_),
+               (unsigned)outbox_.size(), inFlight_,
                (unsigned long)sentPackets_, (unsigned long)lostRecords_.load(), (unsigned long)lostPackets_);
+    blePacketsLogged_ = blePackets;
 }
 
 int Flowtrack::fnMode(String arg) {
