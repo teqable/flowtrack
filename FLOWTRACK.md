@@ -72,6 +72,33 @@ particle flash <device> flowtrack.bin     # over the air
 Mark the device as development device in the console, otherwise the product
 firmware replaces it.
 
+### Version
+
+The console shows the firmware version from `TRACKER_PRODUCT_VERSION` in
+`src/tracker_config.h`: 2301 = Tracker Edge v23 + flowtrack revision 01.
+Increase it with every release (2302, …). On a new Tracker Edge base, e.g. v24,
+continue with 2401. Maximum 65535.
+
+### Flashing over USB from a rootless container
+
+A CLI command running in a rootless container does not see the device again
+after it reconnects to USB in another mode (normal ↔ DFU). Commands then fail
+with "Unable to reconnect" or a timeout, although the step itself worked. Run
+the steps one by one and check the mode in between:
+
+```
+particle usb list                      # ", DFU" at the end = DFU mode
+particle usb dfu                       # to DFU mode; a timeout error is normal
+particle update --target 6.4.1         # Device OS; repeat until the device boots
+particle flash --local flowtrack.bin   # application
+particle usb reset                     # leave DFU mode if it stays there
+```
+
+In DFU mode, `particle flash --local` cannot read the installed Device OS
+version and writes the application only. Update Device OS with
+`particle update --target 6.4.1` first. On the laptop, `lsusb | grep 2b04`
+shows the mode as well: `2b04:c01a` normal, `2b04:d01a` DFU.
+
 ## Serial log
 
 `particle serial monitor` shows a status line every minute

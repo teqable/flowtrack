@@ -1,6 +1,9 @@
 
 # Particle Tracker Edge Firmware
 
+> **This fork (branch `flowtrack`)** extends Tracker Edge v23 with per-second motion and load
+> records for material flow analysis. See [FLOWTRACK.md](FLOWTRACK.md).
+
 Application reference firmware for the Particle Tracker.
 
 # Resources
