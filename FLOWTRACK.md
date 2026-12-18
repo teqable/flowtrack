@@ -12,6 +12,7 @@ and, outdoors, the GNSS fix.
 |---|---|
 | `src/flowtrack.h`, `src/flowtrack.cpp` | New module: sampling thread (IMU FIFO, optical sensor every 20 ms), BLE scan thread, per-second records, packets, outbox |
 | `src/main.cpp` | Calls `flowtrack::Flowtrack::instance().init()` and `.loop()` |
+| `src/tracker_location.cpp` | Fix: the first location publish after a restart no longer waits forever for a GNSS lock (indoors), which also blocked all later publishes |
 | `lib/bmi160/src/*` | Gyroscope support; a continuous mode that keeps accelerometer and gyroscope in normal power mode at the same rate (50 Hz) and fills the FIFO |
 
 The standard Tracker Edge behaviour (location publishes, configuration from the
@@ -128,8 +129,8 @@ device, so the product firmware does not replace it.
 ### Version
 
 The console shows the firmware version from `TRACKER_PRODUCT_VERSION` in
-`src/tracker_config.h`: 2304 = Tracker Edge v23 + flowtrack revision 04.
-Increase it with every release (2305, …). On a new Tracker Edge base, e.g. v24,
+`src/tracker_config.h`: 2305 = Tracker Edge v23 + flowtrack revision 05.
+Increase it with every release (2306, …). On a new Tracker Edge base, e.g. v24,
 continue with 2401. Maximum 65535.
 
 ### Setting up a new tracker

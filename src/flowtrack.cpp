@@ -191,9 +191,11 @@ void Flowtrack::sampleLoop() {
         // --- IMU samples since the last pass, oldest first ---
         size_t count = 0;
         unsigned skipped = 0;
+        int ret = particle::Bmi160::getInstance().readFifo(fifo_, FIFO_SAMPLES_MAX, count, skipped);
+        // Time of the read taken afterwards: readFifo() may wait more than a
+        // second for the SPI bus, and the newest sample is from just before it got it
         uint32_t readUs = micros();
         system_tick_t readMs = millis();
-        int ret = particle::Bmi160::getInstance().readFifo(fifo_, FIFO_SAMPLES_MAX, count, skipped);
         if (ret != SYSTEM_ERROR_NONE) {
             acc.errors++;
         }

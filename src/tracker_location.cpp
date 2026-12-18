@@ -427,11 +427,17 @@ int TrackerLocation::enableGnss() {
     if (SYSTEM_ERROR_NONE != ret) {
         decGnssCycle();
     }
-    _gnssStartedSec = System.uptime();
+    // flowtrack: loop() calls this every second. Keep the time GNSS was turned
+    // on; resetting it on every call made the first publish after a restart
+    // wait for a GNSS lock forever (indoors), and with it every later publish.
+    if (!_gnssStartedSec || (SYSTEM_ERROR_NONE != ret)) {
+        _gnssStartedSec = System.uptime();
+    }
     return ret;
 }
 
 int TrackerLocation::disableGnss() {
+    _gnssStartedSec = 0;    // flowtrack: next enableGnss() starts the wait anew
     return LocationService::instance().stop();
 }
 
