@@ -63,10 +63,16 @@ enum Bmi160Register: uint8_t {
     INT_STATUS_1_ADDR       = 0x1d,
     INT_STATUS_2_ADDR       = 0x1e,
     INT_STATUS_3_ADDR       = 0x1f,
+    FIFO_LENGTH_0_ADDR      = 0x22,   // flowtrack
+    FIFO_LENGTH_1_ADDR      = 0x23,   // flowtrack
+    FIFO_DATA_ADDR          = 0x24,   // flowtrack
     ACC_CONF_ADDR           = 0x40,
     ACC_RANGE_ADDR          = 0x41,
     GYR_CONF_ADDR           = 0x42,   // flowtrack
     GYR_RANGE_ADDR          = 0x43,   // flowtrack
+    FIFO_DOWNS_ADDR         = 0x45,   // flowtrack
+    FIFO_CONFIG_0_ADDR      = 0x46,   // flowtrack
+    FIFO_CONFIG_1_ADDR      = 0x47,   // flowtrack
     INT_EN_0_ADDR           = 0x50,
     INT_EN_1_ADDR           = 0x51,
     INT_EN_2_ADDR           = 0x52,
@@ -403,9 +409,30 @@ enum Bmi160Command: uint8_t {
     CMD_ACC_PMU_MODE_LOW        = 0x12,
     CMD_GYR_PMU_MODE_SUSPEND    = 0x14,   // flowtrack
     CMD_GYR_PMU_MODE_NORMAL     = 0x15,   // flowtrack
+    CMD_FIFO_FLUSH              = 0xb0,   // flowtrack
     CMD_INT_RESET               = 0xb1,
     CMD_SOFT_RESET              = 0xb6,
 };
 
 
 } // anonymous namespace
+
+// flowtrack: FIFO (frames with header, gyroscope and accelerometer data)
+#define FIFO_LENGTH_1_MASK              (0x07)      // byte counter bits 10:8
+#define FIFO_SIZE                       (1024)      // bytes
+#define FIFO_DOWNS_FILTERED             (0x88)      // filtered data at the ODR, no downsampling
+#define FIFO_CONFIG_1_GYR_EN            (0x80)
+#define FIFO_CONFIG_1_ACC_EN            (0x40)
+#define FIFO_CONFIG_1_HEADER_EN         (0x10)
+
+// Frame headers
+#define FIFO_HEAD_MODE_MASK             (0xc0)
+#define FIFO_HEAD_MODE_REGULAR          (0x80)
+#define FIFO_HEAD_MODE_CONTROL          (0x40)
+#define FIFO_HEAD_MAG                   (0x10)      // regular frame: 8 bytes magnetometer
+#define FIFO_HEAD_GYR                   (0x08)      // regular frame: 6 bytes gyroscope
+#define FIFO_HEAD_ACC                   (0x04)      // regular frame: 6 bytes accelerometer
+#define FIFO_HEAD_OVER_READ             (0x80)      // FIFO empty
+#define FIFO_HEAD_SKIP                  (0x40)      // 1 byte: number of frames lost (FIFO was full)
+#define FIFO_HEAD_SENSOR_TIME           (0x44)      // 3 bytes
+#define FIFO_HEAD_INPUT_CONFIG          (0x48)      // 1 byte

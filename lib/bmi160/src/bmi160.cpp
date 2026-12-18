@@ -17,6 +17,7 @@
 #include "bmi160.h"
 #include "bmi160regs.h"
 #include "endian_util.h"
+#include <algorithm>
 #include <cmath>
 
 using namespace spark;
@@ -319,6 +320,10 @@ int Bmi160::setAccelRate(float& rate, bool feedback) {
     }
 
     auto odr = convertRateToOdr(workRate);
+    if (continuous_) {
+        // flowtrack: the FIFO needs both sensors at the same rate
+        odr = gyroConfReg_ & GYR_CONF_ODR_MASK;
+    }
 
     // Enable undersampling (low power mode); not in flowtrack continuous (normal) mode
     uint8_t reg = (continuous_ ? 0 : ACC_CONF_USAMPLE_MASK) | odr | (ACCEL_CONF_BWP_NORMAL << ACC_CONF_BWP_SHIFT);
@@ -787,11 +792,12 @@ int Bmi160::applyContinuous() {
     delay(BMI160_ACC_PMU_CMD_TIME);
     accelPmu_ = PMU_STATUS_ACC_NORMAL;
 
-    uint8_t reg = 0;
-    CHECK(readRegister(Bmi160Register::ACC_CONF_ADDR, &reg));
-    reg &= ~(ACC_CONF_USAMPLE_MASK | ACC_CONF_BWP_MASK);
-    reg |= (ACCEL_CONF_BWP_NORMAL << ACC_CONF_BWP_SHIFT);
+    // Same output data rate as the gyroscope: then every FIFO frame holds one
+    // gyroscope and one accelerometer sample
+    uint8_t odr = gyroConfReg_ & GYR_CONF_ODR_MASK;
+    uint8_t reg = (uint8_t)((ACCEL_CONF_BWP_NORMAL << ACC_CONF_BWP_SHIFT) | (odr << ACC_CONF_ODR_SHIFT));
     CHECK(writeRegister(Bmi160Register::ACC_CONF_ADDR, reg));
+    rateAccel_ = convertOdrToRate(odr);
 
     // Gyroscope: range and output data rate, then normal mode
     CHECK(writeRegister(Bmi160Register::GYR_RANGE_ADDR, gyroRangeReg_));
@@ -799,6 +805,12 @@ int Bmi160::applyContinuous() {
     CHECK(writeRegister(Bmi160Register::CMD_ADDR, Bmi160Command::CMD_GYR_PMU_MODE_NORMAL));
     delay(BMI160_GYRO_PMU_CMD_TIME);
     gyroPmu_ = PMU_STATUS_GYRO_NORMAL;
+
+    // FIFO: frames with header, gyroscope and accelerometer; start empty
+    CHECK(writeRegister(Bmi160Register::FIFO_DOWNS_ADDR, FIFO_DOWNS_FILTERED));
+    CHECK(writeRegister(Bmi160Register::FIFO_CONFIG_1_ADDR,
+                        FIFO_CONFIG_1_GYR_EN | FIFO_CONFIG_1_ACC_EN | FIFO_CONFIG_1_HEADER_EN));
+    CHECK(writeRegister(Bmi160Register::CMD_ADDR, Bmi160Command::CMD_FIFO_FLUSH));
 
     uint8_t err = 0;
     if (readRegister(Bmi160Register::ERR_REG_ADDR, &err) == SYSTEM_ERROR_NONE && err != 0) {
@@ -888,6 +900,99 @@ int Bmi160::getAccelGyro(Bmi160Accelerometer& accel, Bmi160Gyroscope& gyro) {
     accel.x = convertValue((float)raw[3], (float)rangeAccel_, ACCEL_FULL_RANGE);
     accel.y = convertValue((float)raw[4], (float)rangeAccel_, ACCEL_FULL_RANGE);
     accel.z = convertValue((float)raw[5], (float)rangeAccel_, ACCEL_FULL_RANGE);
+
+    return SYSTEM_ERROR_NONE;
+}
+
+int Bmi160::flushFifo() {
+    const std::lock_guard<RecursiveMutex> lock(mutex_);
+    CHECK_TRUE(initialized_, SYSTEM_ERROR_INVALID_STATE);
+    return writeRegister(Bmi160Register::CMD_ADDR, Bmi160Command::CMD_FIFO_FLUSH);
+}
+
+int Bmi160::readFifo(Bmi160FifoSample* samples, size_t maxSamples, size_t& count, unsigned& skipped) {
+    const std::lock_guard<RecursiveMutex> lock(mutex_);
+    count = 0;
+    skipped = 0;
+    CHECK_TRUE(initialized_, SYSTEM_ERROR_INVALID_STATE);
+
+    // The byte counter only counts complete frames
+    uint8_t len[2] = {};
+    CHECK(readRegister(Bmi160Register::FIFO_LENGTH_0_ADDR, len, sizeof(len)));
+    size_t fill = ((size_t)(len[1] & FIFO_LENGTH_1_MASK) << 8) | len[0];
+    if (fill > sizeof(fifoBuf_)) {
+        fill = sizeof(fifoBuf_);
+    }
+    if (fill == 0) {
+        return SYSTEM_ERROR_NONE;
+    }
+
+    if (type_ == InterfaceType::BMI_SPI) {
+        CHECK(readRegister(Bmi160Register::FIFO_DATA_ADDR, fifoBuf_, (int)fill));
+    }
+    else {
+        // readRegister() moves on to the next address after each I2C chunk
+        for (size_t done = 0; done < fill; ) {
+            size_t chunk = std::min<size_t>(fill - done, I2C_BUFFER_LENGTH);
+            CHECK(readRegister(Bmi160Register::FIFO_DATA_ADDR, &fifoBuf_[done], (int)chunk));
+            done += chunk;
+        }
+    }
+
+    size_t i = 0;
+    while (i < fill) {
+        uint8_t head = fifoBuf_[i];
+        if (head == FIFO_HEAD_OVER_READ) {
+            break;
+        }
+        if ((head & FIFO_HEAD_MODE_MASK) == FIFO_HEAD_MODE_REGULAR) {
+            size_t mag = (head & FIFO_HEAD_MAG) ? 8 : 0;
+            size_t gyr = (head & FIFO_HEAD_GYR) ? 6 : 0;
+            size_t acc = (head & FIFO_HEAD_ACC) ? 6 : 0;
+            if (i + 1 + mag + gyr + acc > fill) {
+                break;
+            }
+            // Order within a frame: magnetometer, gyroscope, accelerometer.
+            // Frames with only one sensor occur right after a configuration change.
+            if (gyr && acc) {
+                if (count < maxSamples) {
+                    const uint8_t* p = &fifoBuf_[i + 1 + mag];
+                    int16_t raw[6];
+                    for (int k = 0; k < 6; k++) {
+                        raw[k] = (int16_t)((uint16_t)p[2 * k] | ((uint16_t)p[2 * k + 1] << 8));
+                    }
+                    Bmi160FifoSample& s = samples[count++];
+                    s.gyro.x = convertValue((float)raw[0], rangeGyro_, GYRO_FULL_RANGE);
+                    s.gyro.y = convertValue((float)raw[1], rangeGyro_, GYRO_FULL_RANGE);
+                    s.gyro.z = convertValue((float)raw[2], rangeGyro_, GYRO_FULL_RANGE);
+                    s.accel.x = convertValue((float)raw[3], (float)rangeAccel_, ACCEL_FULL_RANGE);
+                    s.accel.y = convertValue((float)raw[4], (float)rangeAccel_, ACCEL_FULL_RANGE);
+                    s.accel.z = convertValue((float)raw[5], (float)rangeAccel_, ACCEL_FULL_RANGE);
+                }
+                else {
+                    skipped++;
+                }
+            }
+            i += 1 + mag + gyr + acc;
+        }
+        else if (head == FIFO_HEAD_SKIP) {
+            if (i + 1 < fill) {
+                skipped += fifoBuf_[i + 1];
+            }
+            i += 2;
+        }
+        else if (head == FIFO_HEAD_SENSOR_TIME) {
+            i += 4;
+        }
+        else if (head == FIFO_HEAD_INPUT_CONFIG) {
+            i += 2;
+        }
+        else {
+            // Out of step with the frames: start again with an empty FIFO
+            writeRegister(Bmi160Register::CMD_ADDR, Bmi160Command::CMD_FIFO_FLUSH);
+            return SYSTEM_ERROR_BAD_DATA;
+        }
+    }
 
     return SYSTEM_ERROR_NONE;
 }

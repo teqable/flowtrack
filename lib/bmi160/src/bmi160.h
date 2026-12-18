@@ -33,6 +33,12 @@ struct Bmi160Gyroscope {
     float z;
 };
 
+// flowtrack: one IMU sample read from the FIFO
+struct Bmi160FifoSample {
+    Bmi160Gyroscope gyro;
+    Bmi160Accelerometer accel;
+};
+
 enum class Bmi160AccelSignificantMotionSkip {
     SIG_MOTION_SKIP_1_5_S           = 0,
     SIG_MOTION_SKIP_3_0_S           = 1,
@@ -183,10 +189,18 @@ public:
     // flowtrack: continuous mode keeps accelerometer and gyroscope in normal
     // power mode. While active, sleep() leaves the IMU running, wakeup() selects
     // normal instead of low power mode, and reset() restores the mode.
+    // Both sensors run at gyroRate and write their samples into the FIFO
+    // (1024 bytes, 13 bytes per sample: about 1.5 s at 50 Hz), so no sample is
+    // lost while the shared SPI bus is busy with GNSS or Wi-Fi.
     int startContinuous(float gyroRange, float gyroRate);
     int stopContinuous();
     bool isContinuous() const { return continuous_; }
     int getAccelGyro(Bmi160Accelerometer& accel, Bmi160Gyroscope& gyro);
+    // flowtrack: reads all samples from the FIFO, oldest first. count: samples
+    // stored; skipped: samples lost because the FIFO was full or <samples> too
+    // small. SYSTEM_ERROR_BAD_DATA: unknown frame, the FIFO was flushed.
+    int readFifo(Bmi160FifoSample* samples, size_t maxSamples, size_t& count, unsigned& skipped);
+    int flushFifo();
     int getPmuStatus(uint8_t& val);
     int getErrorRegister(uint8_t& val);
 
@@ -240,6 +254,7 @@ private:
     float rangeGyro_;          // flowtrack, degrees per second
     uint8_t gyroRangeReg_;     // flowtrack, GYR_RANGE register value
     uint8_t gyroConfReg_;      // flowtrack, GYR_CONF register value
+    uint8_t fifoBuf_[1024];    // flowtrack, FIFO_SIZE
     os_queue_t motionSyncQueue_;
     static RecursiveMutex mutex_;
 }; // class Bmi160

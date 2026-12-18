@@ -176,39 +176,68 @@ void Flowtrack::sampleLoop() {
     Accum acc = {};
     uint32_t seq = 0;
     int lastOut1 = -1;
-    uint32_t lastUs = micros();
     system_tick_t next = millis();
     system_tick_t secStart = next;
+    system_tick_t lastSampleMs = next;
+
+    // The IMU clock can differ from its nominal rate by a few percent, and the
+    // integrated angle depends on it: count its samples against the system clock
+    uint32_t periodStartUs = micros();
+    uint32_t periodSamples = 0;
+
+    particle::Bmi160::getInstance().flushFifo();
 
     while (true) {
-        // --- IMU sample ---
-        uint32_t nowUs = micros();
-        float dt = (float)(nowUs - lastUs) * 1e-6f;
-        lastUs = nowUs;
-        if (dt > 0.2f) {
-            dt = 0.2f;          // after a stall, do not integrate the whole gap
+        // --- IMU samples since the last pass, oldest first ---
+        size_t count = 0;
+        unsigned skipped = 0;
+        uint32_t readUs = micros();
+        system_tick_t readMs = millis();
+        int ret = particle::Bmi160::getInstance().readFifo(fifo_, FIFO_SAMPLES_MAX, count, skipped);
+        if (ret != SYSTEM_ERROR_NONE) {
+            acc.errors++;
         }
-
-        particle::Bmi160Accelerometer a = {};
-        particle::Bmi160Gyroscope g = {};
-        if (particle::Bmi160::getInstance().getAccelGyro(a, g) == SYSTEM_ERROR_NONE) {
-            acc.n++;
-            acc.ax += a.x;
-            acc.ay += a.y;
-            acc.az += a.z;
-            float m = sqrtf(a.x * a.x + a.y * a.y + a.z * a.z) - 1.0f;
-            acc.m += m;
-            acc.m2 += m * m;
-            acc.gx += g.x;
-            acc.gy += g.y;
-            acc.gz += g.z;
-            acc.rx += g.x * dt;
-            acc.ry += g.y * dt;
-            acc.rz += g.z * dt;
-            acc.t += dt;
+        if (skipped > 0) {
+            skippedSamples_ += skipped;
+        }
+        if (ret != SYSTEM_ERROR_NONE || skipped > 0) {
+            periodStartUs = readUs;     // gap of unknown length: measure anew
+            periodSamples = 0;
         }
         else {
-            acc.errors++;
+            periodSamples += count;
+            uint32_t span = readUs - periodStartUs;
+            if (span >= PERIOD_WINDOW_US) {
+                float nominal = 1e6f / GYRO_RATE_HZ;
+                float period = (periodSamples > 0) ? (float)span / (float)periodSamples : 0.0f;
+                if (period > 0.95f * nominal && period < 1.05f * nominal) {
+                    samplePeriodUs_ = period;
+                }
+                periodStartUs = readUs;
+                periodSamples = 0;
+            }
+        }
+
+        // The samples are evenly spaced, the newest one was taken just before
+        // readMs; each one goes into the second it was taken in
+        float periodMs = samplePeriodUs_ * 1e-3f;
+        float dt = samplePeriodUs_ * 1e-6f;
+        for (size_t i = 0; i < count; i++) {
+            system_tick_t t = readMs - (system_tick_t)lroundf((float)(count - 1 - i) * periodMs);
+            if ((int32_t)(t - lastSampleMs) < 0) {
+                t = lastSampleMs;
+            }
+            lastSampleMs = t;
+            while ((int32_t)(t - secStart) >= 1000) {
+                closeSecond(acc, seq, secStart, readMs);
+            }
+            addSample(acc, fifo_[i], dt);
+        }
+
+        // Seconds without IMU samples (IMU stopped, FIFO overflow) end by the clock
+        system_tick_t nowMs = millis();
+        while ((int32_t)(nowMs - secStart) >= (int32_t)(1000 + CLOSE_LAG_MS)) {
+            closeSecond(acc, seq, secStart, nowMs);
         }
 
         // --- Optical sensor ---
@@ -227,21 +256,7 @@ void Flowtrack::sampleLoop() {
         }
         lastOut1 = out1;
 
-        // --- End of a second ---
-        system_tick_t nowMs = millis();
-        if (nowMs - secStart >= 1000) {
-            secStart += 1000;
-            if (nowMs - secStart >= 1000) {
-                secStart = nowMs;   // far behind (e.g. long stall): resynchronize
-            }
-            SecRecord rec = finishSecond(acc, seq++);
-            if (os_queue_put(queue_, &rec, 0, nullptr)) {
-                lostRecords_++;
-            }
-            acc = {};
-        }
-
-        // --- Wait for the next sample ---
+        // --- Wait for the next pass ---
         next += SAMPLE_PERIOD_MS;
         int32_t wait = (int32_t)(next - millis());
         if (wait > 0) {
@@ -253,10 +268,50 @@ void Flowtrack::sampleLoop() {
     }
 }
 
-SecRecord Flowtrack::finishSecond(const Accum& acc, uint32_t seq) {
+void Flowtrack::addSample(Accum& acc, const particle::Bmi160FifoSample& s, float dt) {
+    const particle::Bmi160Accelerometer& a = s.accel;
+    const particle::Bmi160Gyroscope& g = s.gyro;
+    acc.n++;
+    acc.ax += a.x;
+    acc.ay += a.y;
+    acc.az += a.z;
+    float m = sqrtf(a.x * a.x + a.y * a.y + a.z * a.z) - 1.0f;
+    acc.m += m;
+    acc.m2 += m * m;
+    acc.gx += g.x;
+    acc.gy += g.y;
+    acc.gz += g.z;
+    acc.rx += g.x * dt;
+    acc.ry += g.y * dt;
+    acc.rz += g.z * dt;
+    acc.t += dt;
+}
+
+void Flowtrack::closeSecond(Accum& acc, uint32_t& seq, system_tick_t& secStart, system_tick_t nowMs) {
+    // After a very long stall, skip the empty seconds instead of sending them
+    uint32_t behind = (uint32_t)(nowMs - secStart) / 1000;
+    if (behind > 60) {
+        uint32_t skip = behind - 2;
+        seq += skip;
+        secStart += skip * 1000;
+        lostRecords_ += skip;
+    }
+
+    uint32_t lateS = (uint32_t)(nowMs - (secStart + 1000)) / 1000;
+    SecRecord rec = finishSecond(acc, seq, lateS);
+    if (os_queue_put(queue_, &rec, 0, nullptr)) {
+        lostRecords_++;
+    }
+    acc = {};
+    seq++;
+    secStart += 1000;
+}
+
+SecRecord Flowtrack::finishSecond(const Accum& acc, uint32_t seq, uint32_t lateS) {
     SecRecord r = {};
     r.seq = seq;
-    r.time = Time.isValid() ? (uint32_t)Time.now() : 0;
+    // lateS: the second ended this many seconds ago (closed after a stall)
+    r.time = Time.isValid() ? (uint32_t)Time.now() - lateS : 0;
     r.samples = (acc.n > 0xffff) ? 0xffff : (uint16_t)acc.n;
     r.changes = acc.changes;
 
@@ -493,10 +548,16 @@ void Flowtrack::appendRecord(const SecRecord& rec, bool withGnss) {
                  (unsigned long)rec.beacon, (int)rec.beaconRssi, (unsigned)rec.beaconCount);
     }
 
+    // IMU samples: empty when complete, saves bytes
+    char samples[8] = ",";
+    if (rec.samples != SAMPLES_NOMINAL) {
+        snprintf(samples, sizeof(samples), ",%u", (unsigned)rec.samples);
+    }
+
     char line[160];
-    int len = snprintf(line, sizeof(line), "%lu,%c,%u,%u,%d,%d,%d,%d,%d,%d%s%s",
+    int len = snprintf(line, sizeof(line), "%lu,%c,%u,%u,%d,%d,%d,%d,%d,%d%s%s%s",
                        (unsigned long)(rec.seq - base), rec.load, (unsigned)rec.changes, (unsigned)rec.vib,
-                       rec.ax, rec.ay, rec.az, rec.rx, rec.ry, rec.rz, beacon, gnss);
+                       rec.ax, rec.ay, rec.az, rec.rx, rec.ry, rec.rz, samples, beacon, gnss);
     if (len <= 0 || len >= (int)sizeof(line)) {
         return;
     }
@@ -504,9 +565,9 @@ void Flowtrack::appendRecord(const SecRecord& rec, bool withGnss) {
     // Packet full: send it and start a new one with this record
     if (recLen_ > 0 && recLen_ + 1 + (size_t)len > PAYLOAD_MAX - HEADER_MAX) {
         flush();
-        len = snprintf(line, sizeof(line), "0,%c,%u,%u,%d,%d,%d,%d,%d,%d%s%s",
+        len = snprintf(line, sizeof(line), "0,%c,%u,%u,%d,%d,%d,%d,%d,%d%s%s%s",
                        rec.load, (unsigned)rec.changes, (unsigned)rec.vib,
-                       rec.ax, rec.ay, rec.az, rec.rx, rec.ry, rec.rz, beacon, gnss);
+                       rec.ax, rec.ay, rec.az, rec.rx, rec.ry, rec.rz, samples, beacon, gnss);
         if (len <= 0 || len >= (int)sizeof(line)) {
             return;
         }
@@ -541,11 +602,11 @@ void Flowtrack::flush() {
     char payload[PAYLOAD_MAX + 1];
     int len = snprintf(payload, sizeof(payload),
         "{\"v\":%d,\"t\":%lu,\"s\":%lu,\"m\":%d,\"b\":%d,\"p\":%d,"
-        "\"gb\":[%d,%d,%d],\"sm\":%u,\"lq\":%lu,\"lp\":%lu,\"ir\":%lu,\"bl\":%lu,\"r\":\"%s\"}",
+        "\"gb\":[%d,%d,%d],\"sm\":%u,\"lq\":%lu,\"lp\":%lu,\"ir\":%lu,\"bl\":%lu,\"is\":%lu,\"r\":\"%s\"}",
         FORMAT_VERSION, (unsigned long)firstTime_, (unsigned long)firstSeq_, (int)mode_,
         battery, power, lastRec_.bx, lastRec_.by, lastRec_.bz, (unsigned)minSamples_,
         (unsigned long)lostRecords_.load(), (unsigned long)lostPackets_, (unsigned long)imuRestarts_,
-        (unsigned long)blePackets_.load(), recBuf_);
+        (unsigned long)blePackets_.load(), (unsigned long)skippedSamples_.load(), recBuf_);
 
     recLen_ = 0;
     recBuf_[0] = '\0';
@@ -633,9 +694,10 @@ void Flowtrack::housekeeping() {
     }
 
     uint32_t blePackets = blePackets_.load();
-    ftLog.info("seq %lu load %c vib %u samples %u beacons/min %lu | outbox %u in flight %u sent %lu lost rec %lu pkt %lu",
+    ftLog.info("seq %lu load %c vib %u samples %u imu period %lu us lost %lu beacons/min %lu | outbox %u in flight %u sent %lu lost rec %lu pkt %lu",
                (unsigned long)lastRec_.seq, lastRec_.load ? lastRec_.load : '-', (unsigned)lastRec_.vib,
-               (unsigned)lastRec_.samples, (unsigned long)(blePackets - blePacketsLogged_),
+               (unsigned)lastRec_.samples, (unsigned long)lroundf(samplePeriodUs_),
+               (unsigned long)skippedSamples_.load(), (unsigned long)(blePackets - blePacketsLogged_),
                (unsigned)outbox_.size(), inFlight_,
                (unsigned long)sentPackets_, (unsigned long)lostRecords_.load(), (unsigned long)lostPackets_);
     blePacketsLogged_ = blePackets;

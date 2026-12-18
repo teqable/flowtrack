@@ -10,12 +10,30 @@ and, outdoors, the GNSS fix.
 
 | File | Change |
 |---|---|
-| `src/flowtrack.h`, `src/flowtrack.cpp` | New module: sampling thread (50 Hz), BLE scan thread, per-second records, packets, outbox |
+| `src/flowtrack.h`, `src/flowtrack.cpp` | New module: sampling thread (IMU FIFO, optical sensor every 20 ms), BLE scan thread, per-second records, packets, outbox |
 | `src/main.cpp` | Calls `flowtrack::Flowtrack::instance().init()` and `.loop()` |
-| `lib/bmi160/src/*` | Gyroscope support and a continuous mode that keeps accelerometer and gyroscope in normal power mode |
+| `lib/bmi160/src/*` | Gyroscope support; a continuous mode that keeps accelerometer and gyroscope in normal power mode at the same rate (50 Hz) and fills the FIFO |
 
 The standard Tracker Edge behaviour (location publishes, configuration from the
-console, motion and high-g triggers) is unchanged.
+console, motion and high-g triggers) is unchanged, except that the accelerometer
+runs at 50 Hz instead of 100 Hz.
+
+## IMU samples and the FIFO
+
+IMU, GNSS receiver and Wi-Fi module share one SPI bus. While a location publish
+scans Wi-Fi or reads GNSS, the sampling thread can be held up for up to about a
+second. Up to version 2303 these samples were lost (2–30 instead of 50 per
+second). Since 2304 the IMU writes every sample into its FIFO (1024 bytes, 13
+bytes per sample: about 1.5 s at 50 Hz); the thread empties it every 20 ms and
+puts each sample into the second it was taken in. Samples are lost only when
+the thread is held up longer than the FIFO lasts; `is` in the header counts them.
+
+The angle is integrated with the IMU sample period, measured against the system
+clock over 60 s (the IMU clock may deviate by a few percent). The serial log
+shows it as `imu period`.
+
+With the accelerometer at 50 Hz, its filter passes up to about 20 Hz instead of
+40 Hz, so `vib` reads somewhat lower than with 2303 when the vehicle shakes fast.
 
 ## Hardware
 
@@ -38,12 +56,17 @@ seconds. The name starts with `loc`, so a webhook that triggers on the prefix
 `src/flowtrack.h`. Example:
 
 ```
-{"v":2,"t":1765360107,"s":107,"m":1,"b":87,"p":1,"gb":[12,-5,3],"sm":50,"lq":0,"lp":0,"ir":0,"bl":412,
- "r":"0,1,0,3,-12,30,998,1,-2,0,123456,-67,2;1,1,0,45,-12,30,998,1,-2,120,,,,4737689,854169,23,3;..."}
+{"v":3,"t":1765360107,"s":107,"m":1,"b":87,"p":1,"gb":[12,-5,3],"sm":47,"lq":0,"lp":0,"ir":0,"bl":412,"is":0,
+ "r":"0,1,0,3,-12,30,998,1,-2,0,,123456,-67,2;1,1,0,45,-12,30,998,1,-2,120,47,,,,4737689,854169,23,3;..."}
 ```
 
-Record: `dt,L,c,vib,ax,ay,az,rx,ry,rz,bid,brssi,bn[,lat,lon,v,acc]` (13 fields, 17
-with GNSS). `bid,brssi,bn` are empty if no beacon was received in that second.
+Record (format 3, since 2304): `dt,L,c,vib,ax,ay,az,rx,ry,rz,n,bid,brssi,bn[,lat,lon,v,acc]`
+(14 fields, 18 with GNSS). `n` is the number of IMU samples in that second and
+empty if complete (50). `bid,brssi,bn` are empty if no beacon was received in
+that second.
+
+Format 2 (2302–2303) has no `n`: `dt,L,c,vib,ax,ay,az,rx,ry,rz,bid,brssi,bn[,lat,lon,v,acc]`;
+there only `sm` in the header tells the lowest sample count of the packet.
 
 ## Modes
 
@@ -105,8 +128,8 @@ device, so the product firmware does not replace it.
 ### Version
 
 The console shows the firmware version from `TRACKER_PRODUCT_VERSION` in
-`src/tracker_config.h`: 2303 = Tracker Edge v23 + flowtrack revision 03.
-Increase it with every release (2304, …). On a new Tracker Edge base, e.g. v24,
+`src/tracker_config.h`: 2304 = Tracker Edge v23 + flowtrack revision 04.
+Increase it with every release (2305, …). On a new Tracker Edge base, e.g. v24,
 continue with 2401. Maximum 65535.
 
 ### Setting up a new tracker
@@ -164,5 +187,5 @@ particle usb reset                     # leave DFU mode if it stays there
 ## Serial log
 
 `particle serial monitor` shows a status line every minute
-(`[app.flowtrack] seq … load … vib … samples …`) and every packet sent
+(`[app.flowtrack] seq … load … vib … samples … imu period … us lost …`) and every packet sent
 (`cloud sent: …`).

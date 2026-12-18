@@ -15,8 +15,10 @@
  *
  * What it does
  * ------------
- * A sampling thread reads accelerometer, gyroscope and the optical sensor
- * inputs at 50 Hz and condenses them into one record per second. A BLE thread
+ * The IMU samples accelerometer and gyroscope at 50 Hz into its FIFO (about
+ * 1.5 s deep), so samples survive while the shared SPI bus is busy with GNSS
+ * or Wi-Fi. A sampling thread empties the FIFO, reads the optical sensor
+ * inputs every 20 ms and condenses both into one record per second. A BLE thread
  * scans continuously for beacons (Eddystone, iBeacon, Teltonika EYE) and adds
  * the strongest beacon of each second to the record. The main
  * loop decides which seconds are sent (only around activity in AUTO mode),
@@ -24,7 +26,7 @@
  * bytes (one Data Operation each) and keeps packets while offline.
  *
  * Event "loc-data", JSON:
- *   v   format version (2)
+ *   v   format version (3)
  *   t   Unix time of the first record in s (0 = time not yet known)
  *   s   sequence number of the first record (seconds since flowtrack start)
  *   m   mode: 0 off, 1 auto, 2 always
@@ -32,11 +34,12 @@
  *   p   power source (System.powerSource(): 1 VIN, 2 USB host, 3 USB adapter,
  *       5 battery)
  *   gb  gyroscope bias x,y,z in 0.01 deg/s (already subtracted below)
- *   sm  lowest number of samples in one second within this packet (normal 50)
+ *   sm  lowest number of IMU samples in one second within this packet (normal 50)
  *   lq  records lost since boot because the main loop was too slow
  *   lp  packets lost since boot because the outbox was full (offline too long)
  *   ir  IMU restarts since boot
  *   bl  beacon packets received since boot (all beacons)
+ *   is  IMU samples lost since boot because the FIFO was full
  *   r   records, separated by ';', fields separated by ',':
  *         dt   seconds since the first record (s + dt = sequence number)
  *         L    optical sensor: 1 = OUT1 active, 0 = OUT1 inactive,
@@ -46,6 +49,8 @@
  *         vib  standard deviation of |a| in mg (vibration, driving)
  *         ax,ay,az  mean acceleration in mg (gravity included: tilt)
  *         rx,ry,rz  rotation within the second in 0.1 deg (bias removed)
+ *         n    IMU samples in this second; empty = 50 (complete). Fewer
+ *              samples make ax..rz less reliable (version 3)
  *         bid  strongest beacon of the second: last 3 bytes of its BLE address
  *              as hex, e.g. "123456" for C0:FF:EE:12:34:56; empty if none
  *         brssi  its strongest signal in the second in dBm; empty if none
@@ -64,6 +69,7 @@
 
 #include "Particle.h"
 #include "cloud_service.h"
+#include "bmi160.h"
 #include <atomic>
 #include <deque>
 
@@ -93,7 +99,11 @@ constexpr pin_t PIN_OUT2 = D9;                  // M8 pin 4, AO038 OUT2 (dark sw
 // ---- Sampling --------------------------------------------------------------
 constexpr system_tick_t SAMPLE_PERIOD_MS = 20;  // 50 Hz
 constexpr float GYRO_RANGE_DPS = 250.0f;        // forklift turns stay well below
-constexpr float GYRO_RATE_HZ = 50.0f;           // matches the sampling rate
+constexpr float GYRO_RATE_HZ = 50.0f;           // IMU output rate (gyroscope and accelerometer)
+constexpr unsigned SAMPLES_NOMINAL = 50;        // IMU samples per second at GYRO_RATE_HZ
+constexpr size_t FIFO_SAMPLES_MAX = 80;         // the FIFO holds at most 78 samples
+constexpr system_tick_t CLOSE_LAG_MS = 100;     // close a second without IMU samples this late
+constexpr uint32_t PERIOD_WINDOW_US = 60000000; // estimate the IMU sample period over 60 s
 
 // ---- BLE beacons -------------------------------------------------------------
 constexpr uint16_t BLE_SCAN_INTERVAL = 80;      // 50 ms, in 0.625 ms units
@@ -117,13 +127,13 @@ constexpr const char* EVENT_NAME = "loc-data";  // "loc" prefix: existing webhoo
 constexpr const char* FUNCTION_NAME = "ftmode";
 constexpr uint32_t PACKET_S = 25;               // at most this many seconds per packet
 constexpr size_t PAYLOAD_MAX = 1000;            // bytes per event = 1 Data Operation
-constexpr size_t HEADER_MAX = 180;              // reserved for the JSON header
+constexpr size_t HEADER_MAX = 190;              // reserved for the JSON header (worst case 183)
 constexpr size_t OUTBOX_MAX = 20;               // packets kept while offline (~20 KB RAM)
 constexpr unsigned MAX_IN_FLIGHT = 2;
 constexpr system_tick_t SEND_SPACING_MS = 1000;
 constexpr system_tick_t IN_FLIGHT_TIMEOUT_MS = 120000;
 constexpr std::size_t PUBLISH_PRIORITY = 1;     // below the standard "loc" events (0)
-constexpr int FORMAT_VERSION = 2;
+constexpr int FORMAT_VERSION = 3;
 
 static_assert(PAYLOAD_MAX <= particle::protocol::MAX_EVENT_DATA_LENGTH,
               "PAYLOAD_MAX exceeds the event data size of this Device OS");
@@ -188,7 +198,9 @@ private:
     void bleLoop();
     void takeBestBeacon(SecRecord& rec);
     void sampleLoop();
-    SecRecord finishSecond(const Accum& acc, uint32_t seq);
+    void addSample(Accum& acc, const particle::Bmi160FifoSample& s, float dt);
+    void closeSecond(Accum& acc, uint32_t& seq, system_tick_t& secStart, system_tick_t nowMs);
+    SecRecord finishSecond(const Accum& acc, uint32_t seq, uint32_t lateS);
 
     void handleRecord(const SecRecord& rec);
     void appendRecord(const SecRecord& rec, bool withGnss);
@@ -207,6 +219,8 @@ private:
     // Sampling thread state
     float biasX_ = 0.0f, biasY_ = 0.0f, biasZ_ = 0.0f;
     bool biasValid_ = false;
+    particle::Bmi160FifoSample fifo_[FIFO_SAMPLES_MAX] = {};
+    float samplePeriodUs_ = 1e6f / GYRO_RATE_HZ;    // measured against the system clock
 
     // Main loop state
     Mode mode_ = static_cast<Mode>(FLOWTRACK_DEFAULT_MODE);
@@ -234,6 +248,7 @@ private:
 
     // Counters
     std::atomic<uint32_t> lostRecords_{0};  // written by the sampling thread
+    std::atomic<uint32_t> skippedSamples_{0};   // IMU samples lost (FIFO full), sampling thread
 
     // BLE: filled by the scan callback, emptied each second by the sampling thread
     os_thread_t bleThread_ = nullptr;

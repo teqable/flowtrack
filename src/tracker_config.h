@@ -46,7 +46,7 @@
 #endif
 
 #ifndef TRACKER_PRODUCT_VERSION
-#define TRACKER_PRODUCT_VERSION               (2303) // flowtrack: Tracker Edge v23 + flowtrack revision 03
+#define TRACKER_PRODUCT_VERSION               (2304) // flowtrack: Tracker Edge v23 + flowtrack revision 04
 #endif
 
 #if ( SYSTEM_VERSION >= SYSTEM_VERSION_DEFAULT(4, 0, 0) )
